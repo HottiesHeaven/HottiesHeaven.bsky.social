@@ -1,30 +1,32 @@
 
 import os
 import re
+import json
+import time
+from collections import defaultdict
 from datetime import datetime, timezone, timedelta
-
 from atproto import Client
 
 # ============================================================
 # HOTTIESHEAVEN REPOSTER
+# Account: hottiesheaven.bsky.social
 #
-# - Maximum 3 Bluesky lists
-# - Photos and videos only
-# - Original posts and replies allowed
-# - Reply author must be a member of the list
-# - No quote posts
-# - Lookback: 6 hours
-# - Maximum 5 posts per user
-# - Maximum 25 reposts per run
+# - Repost originele foto- en videoposts
+# - Replies toegestaan als auteur lid is van de repostlijst
+# - Quote posts nooit reposten
+# - Alleen posts uit de laatste 6 uur
+# - Maximaal 5 posts per gebruiker
+# - Maximaal 25 reposts per run
+# - Originele post wordt rechtstreeks gerepost
 # ============================================================
 
-HANDLE = "hottiesheaven.bsky.social"
+USERNAME = "hottiesheaven.bsky.social"
 PASSWORD = os.getenv("HOTTIESHEAVEN_PASSWORD")
 
 REPOST_LISTS = [
     "https://bsky.app/profile/did:plc:huhmqdisujyzfrjlgmxgmol5/lists/3n2dywccj442j",
-    "",  # Tweede lijst
-    "",  # Derde lijst
+    "",
+    "",
 ]
 
 LOOKBACK_HOURS = 6
@@ -32,12 +34,34 @@ MAX_PER_USER = 5
 MAX_PER_RUN = 25
 PAGE_SIZE = 100
 MAX_PAGES = 30
+SLEEP_SECONDS = 2
 
 STATE_FILE = "hottiesheaven_reposter_state.txt"
 
 
 def log(message):
     print(f"[HottiesHeaven] {message}", flush=True)
+
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def parse_datetime(value):
+    if not value:
+        return None
+
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def get_attr(obj, name):
+    return getattr(obj, name, None) if obj is not None else None
 
 
 def list_url_to_uri(url):
@@ -47,13 +71,37 @@ def list_url_to_uri(url):
     )
 
     if not match:
-        raise ValueError(f"Invalid Bluesky list URL: {url}")
+        raise ValueError(f"Ongeldige Bluesky lijst-URL: {url}")
 
-    did, rkey = match.groups()
+    owner, rkey = match.groups()
+
+    if owner.startswith("did:"):
+        did = owner
+    else:
+        did = client.resolve_handle(owner).did
+
     return f"at://{did}/app.bsky.graph.list/{rkey}"
 
 
-def get_list_members(client, list_uri):
+def load_state():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as file:
+            return set(
+                line.strip()
+                for line in file
+                if line.strip()
+            )
+    except FileNotFoundError:
+        return set()
+
+
+def save_state(state):
+    with open(STATE_FILE, "w", encoding="utf-8") as file:
+        for uri in sorted(state):
+            file.write(uri + "\n")
+
+
+def get_list_members(list_uri):
     members = set()
     cursor = None
 
@@ -79,92 +127,111 @@ def get_list_members(client, list_uri):
     return members
 
 
-def get_media_type(post):
-    embed = getattr(post, "embed", None)
+def post_datetime(post):
+    record = get_attr(post, "record")
+    created_at = get_attr(record, "created_at")
 
-    if embed is None:
-        return None
+    dt = parse_datetime(created_at)
 
-    # Accept direct image and video embeds.
-    # Record-with-media and quote embeds are excluded.
-    type_name = type(embed).__name__
+    if not dt:
+        dt = parse_datetime(get_attr(post, "indexed_at"))
 
-    if "RecordWithMedia" in type_name:
-        return None
+    return dt
 
-    if "ImagesView" in type_name:
-        if getattr(embed, "images", None):
+
+def is_reply(post):
+    record = get_attr(post, "record")
+    return get_attr(record, "reply") is not None
+
+
+def embed_type(post):
+    """
+    Controleert zowel het originele record-embed als de view-embed.
+    Quote embeds worden altijd uitgesloten.
+    """
+
+    record = get_attr(post, "record")
+
+    embeds = [
+        get_attr(record, "embed"),
+        get_attr(post, "embed"),
+    ]
+
+    for embed in embeds:
+        if embed is None:
+            continue
+
+        name = embed.__class__.__name__.lower()
+
+        py_type = str(
+            getattr(embed, "py_type", "") or ""
+        ).lower()
+
+        type_text = name + " " + py_type
+
+        # Quote posts en quote posts met media uitsluiten.
+        if (
+            "recordwithmedia" in type_text
+            or "record_with_media" in type_text
+        ):
+            return "quote"
+
+        if "record" in type_text:
+            return "quote"
+
+    # Eerst controleren of er een direct media-embed aanwezig is.
+    for embed in embeds:
+        if embed is None:
+            continue
+
+        name = embed.__class__.__name__.lower()
+
+        py_type = str(
+            getattr(embed, "py_type", "") or ""
+        ).lower()
+
+        type_text = name + " " + py_type
+
+        if "images" in type_text:
             return "photo"
 
-    if "VideoView" in type_name:
-        if getattr(embed, "playlist", None):
+        if "video" in type_text:
             return "video"
 
-    return None
+    return "none"
 
 
-def is_quote_post(post):
-    record = getattr(post, "record", None)
-    embed = getattr(record, "embed", None)
+def suitable(post):
+    # Quote posts nooit toelaten.
+    media = embed_type(post)
 
-    if embed is None:
+    if media not in {"photo", "video"}:
         return False
 
-    return "Record" in type(embed).__name__
+    return True
 
 
-def parse_created_at(value):
-    if not value:
-        return None
-
-    try:
-        result = datetime.fromisoformat(
-            value.replace("Z", "+00:00")
-        )
-
-        if result.tzinfo is None:
-            result = result.replace(tzinfo=timezone.utc)
-
-        return result.astimezone(timezone.utc)
-
-    except (ValueError, AttributeError):
-        return None
+def is_old(post, cutoff):
+    dt = post_datetime(post)
+    return bool(dt and dt < cutoff)
 
 
-def load_state():
-    try:
-        with open(STATE_FILE, "r", encoding="utf-8") as file:
-            return set(
-                line.strip()
-                for line in file
-                if line.strip()
-            )
-    except FileNotFoundError:
-        return set()
-
-
-def save_state(state):
-    with open(STATE_FILE, "w", encoding="utf-8") as file:
-        for uri in sorted(state):
-            file.write(uri + "\n")
-
-
-def get_list_posts(client, list_uri, members, cutoff):
+def get_list_posts(list_uri, members, cutoff):
     posts = []
     cursor = None
-    checked = 0
 
     stats = {
+        "checked": 0,
         "old": 0,
         "no_date": 0,
         "not_member": 0,
         "no_media": 0,
-        "quote": 0,
+        "quotes": 0,
         "eligible": 0,
+        "replies": 0,
     }
 
-    for page in range(MAX_PAGES):
-
+    for page in range(1, MAX_PAGES + 1):
         params = {
             "list": list_uri,
             "limit": PAGE_SIZE,
@@ -178,15 +245,20 @@ def get_list_posts(client, list_uri, members, cutoff):
         if not response.feed:
             break
 
+        stop_scanning = False
+
         for item in response.feed:
-            checked += 1
             post = item.post
+            stats["checked"] += 1
 
-            record = getattr(post, "record", None)
+            author_did = post.author.did
 
-            created_at = parse_created_at(
-                getattr(record, "created_at", None)
-            )
+            # Auteur moet lid zijn van de ingestelde lijst.
+            if author_did not in members:
+                stats["not_member"] += 1
+                continue
+
+            created_at = post_datetime(post)
 
             if not created_at:
                 stats["no_date"] += 1
@@ -194,47 +266,52 @@ def get_list_posts(client, list_uri, members, cutoff):
 
             if created_at < cutoff:
                 stats["old"] += 1
+                stop_scanning = True
                 continue
 
-            author_did = post.author.did
+            media = embed_type(post)
 
-            if author_did not in members:
-                stats["not_member"] += 1
+            if media == "quote":
+                stats["quotes"] += 1
                 continue
 
-            if is_quote_post(post):
-                stats["quote"] += 1
-                continue
-
-            media_type = get_media_type(post)
-
-            if not media_type:
+            if media not in {"photo", "video"}:
                 stats["no_media"] += 1
                 continue
+
+            if is_reply(post):
+                stats["replies"] += 1
 
             posts.append({
                 "uri": post.uri,
                 "cid": post.cid,
                 "author": author_did,
                 "created_at": created_at,
-                "media": media_type,
+                "media": media,
+                "reply": is_reply(post),
             })
 
             stats["eligible"] += 1
 
-        cursor = response.cursor
+        log(
+            f"Pagina {page}: {len(response.feed)} posts bekeken"
+        )
 
-        if not cursor:
+        if stop_scanning or not response.cursor:
             break
 
+        cursor = response.cursor
+
     log(
-        f"Feed checked: {checked} | "
-        f"Old: {stats['old']} | "
-        f"No date: {stats['no_date']} | "
-        f"Not member: {stats['not_member']} | "
-        f"No media: {stats['no_media']} | "
-        f"Quotes: {stats['quote']} | "
-        f"Eligible: {stats['eligible']}"
+        "Feedcontrole: "
+        f"{stats['checked']} bekeken | "
+        f"Oud: {stats['old']} | "
+        f"Geen datum: {stats['no_date']} | "
+        f"Geen lid: {stats['not_member']} | "
+        f"Geen media: {stats['no_media']} | "
+        f"Quotes: {stats['quotes']} | "
+        f"Replies: {stats['replies']} | "
+        f"Geschikt: {stats['eligible']}"
     )
 
     return posts
@@ -243,7 +320,7 @@ def get_list_posts(client, list_uri, members, cutoff):
 def main():
     if not PASSWORD:
         raise RuntimeError(
-            "Missing GitHub Secret HOTTIESHEAVEN_PASSWORD."
+            "GitHub Secret HOTTIESHEAVEN_PASSWORD ontbreekt."
         )
 
     urls = [
@@ -253,35 +330,34 @@ def main():
     ]
 
     if not urls:
-        raise RuntimeError("No repost lists configured.")
+        raise RuntimeError("Geen repostlijst ingesteld.")
 
     if len(urls) > 3:
-        raise RuntimeError("Maximum 3 lists allowed.")
+        raise RuntimeError("Maximaal 3 repostlijsten toegestaan.")
+
+    global client
 
     client = Client()
-    client.login(HANDLE, PASSWORD)
+    client.login(USERNAME, PASSWORD)
 
-    log(f"Logged in as {HANDLE}.")
+    log(f"Ingelogd als {USERNAME}")
 
-    cutoff = datetime.now(timezone.utc) - timedelta(
-        hours=LOOKBACK_HOURS
-    )
-
+    cutoff = now_utc() - timedelta(hours=LOOKBACK_HOURS)
     state = load_state()
+
     all_posts = []
     seen = set()
 
     for url in urls:
         list_uri = list_url_to_uri(url)
 
-        log(f"Reading list: {list_uri}")
+        log(f"Lijst ophalen: {list_uri}")
 
-        members = get_list_members(client, list_uri)
+        members = get_list_members(list_uri)
 
-        log(f"List members found: {len(members)}")
+        log(f"Leden gevonden: {len(members)}")
 
         posts = get_list_posts(
-            client,
             list_uri,
             members,
             cutoff
@@ -292,56 +368,68 @@ def main():
                 seen.add(post["uri"])
                 all_posts.append(post)
 
+    # Oudste eerst, nieuwste als laatste.
     all_posts.sort(
-        key=lambda post: post["created_at"],
-        reverse=True
+        key=lambda post: post["created_at"]
     )
 
-    log(f"Total unique eligible posts: {len(all_posts)}")
-
-    user_counts = {}
+    user_counts = defaultdict(int)
     reposted = 0
-    skipped_state = 0
-    skipped_limit = 0
+    already_done = 0
+    skipped_user_limit = 0
+
+    log(f"Totaal geschikte unieke posts: {len(all_posts)}")
 
     for post in all_posts:
-
         if reposted >= MAX_PER_RUN:
+            log("Maximum aantal reposts bereikt.")
             break
 
+        uri = post["uri"]
         author = post["author"]
 
-        if post["uri"] in state:
-            skipped_state += 1
+        if uri in state:
+            already_done += 1
             continue
 
-        if user_counts.get(author, 0) >= MAX_PER_USER:
-            skipped_limit += 1
+        if user_counts[author] >= MAX_PER_USER:
+            skipped_user_limit += 1
             continue
 
         try:
-            client.repost(post["uri"], post["cid"])
+            # Rechtstreeks de originele post reposten.
+            client.repost(uri, post["cid"])
 
-            state.add(post["uri"])
-            user_counts[author] = user_counts.get(author, 0) + 1
+            state.add(uri)
+            user_counts[author] += 1
             reposted += 1
 
+            post_type = "REPLY" if post["reply"] else "POST"
+
             log(
-                f"Reposted {post['media']} | "
-                f"Author: {author} | "
-                f"Total: {reposted}/{MAX_PER_RUN}"
+                f"REPOST {post['media']} [{post_type}] | "
+                f"Auteur: {author} | "
+                f"{reposted}/{MAX_PER_RUN} | {uri}"
             )
 
+            time.sleep(SLEEP_SECONDS)
+
         except Exception as exc:
-            log(f"Repost skipped: {exc}")
+            message = str(exc).lower()
+
+            if "already" in message or "duplicate" in message:
+                state.add(uri)
+                log(f"Al gerepost, overgeslagen: {uri}")
+            else:
+                log(f"REPOST ERROR {uri}: {exc}")
 
     save_state(state)
 
     log("================================")
-    log(f"Eligible posts found: {len(all_posts)}")
-    log(f"Already in state: {skipped_state}")
-    log(f"Skipped per-user limit: {skipped_limit}")
-    log(f"Successful reposts: {reposted}")
+    log(f"Geschikte posts gevonden: {len(all_posts)}")
+    log(f"Al verwerkt: {already_done}")
+    log(f"Overgeslagen per-user limiet: {skipped_user_limit}")
+    log(f"Succesvolle reposts: {reposted}")
     log("HOTTIESHEAVEN REPOSTER COMPLETE")
     log("================================")
 
