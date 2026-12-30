@@ -23,14 +23,15 @@ PASSWORD = os.getenv("HOTTIESHEAVEN_PASSWORD")
 
 REPOST_LISTS = [
     "https://bsky.app/profile/did:plc:huhmqdisujyzfrjlgmxgmol5/lists/3n2dywccj442j",
-    "",  # Tweede lijst: plak hier de URL
-    "",  # Derde lijst: plak hier de URL
+    "",  # Tweede lijst
+    "",  # Derde lijst
 ]
 
 LOOKBACK_HOURS = 6
 MAX_PER_USER = 5
 MAX_PER_RUN = 25
 PAGE_SIZE = 100
+MAX_PAGES = 30
 
 STATE_FILE = "hottiesheaven_reposter_state.txt"
 
@@ -84,19 +85,32 @@ def get_media_type(post):
     if embed is None:
         return None
 
-    # Only direct image and video embeds.
+    # Accept direct image and video embeds.
     # Record-with-media and quote embeds are excluded.
     type_name = type(embed).__name__
 
-    if type_name == "AppBskyEmbedImagesView":
+    if "RecordWithMedia" in type_name:
+        return None
+
+    if "ImagesView" in type_name:
         if getattr(embed, "images", None):
             return "photo"
 
-    if type_name == "AppBskyEmbedVideoView":
+    if "VideoView" in type_name:
         if getattr(embed, "playlist", None):
             return "video"
 
     return None
+
+
+def is_quote_post(post):
+    record = getattr(post, "record", None)
+    embed = getattr(record, "embed", None)
+
+    if embed is None:
+        return False
+
+    return "Record" in type(embed).__name__
 
 
 def parse_created_at(value):
@@ -104,9 +118,15 @@ def parse_created_at(value):
         return None
 
     try:
-        return datetime.fromisoformat(
+        result = datetime.fromisoformat(
             value.replace("Z", "+00:00")
         )
+
+        if result.tzinfo is None:
+            result = result.replace(tzinfo=timezone.utc)
+
+        return result.astimezone(timezone.utc)
+
     except (ValueError, AttributeError):
         return None
 
@@ -114,7 +134,11 @@ def parse_created_at(value):
 def load_state():
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as file:
-            return set(line.strip() for line in file if line.strip())
+            return set(
+                line.strip()
+                for line in file
+                if line.strip()
+            )
     except FileNotFoundError:
         return set()
 
@@ -128,8 +152,19 @@ def save_state(state):
 def get_list_posts(client, list_uri, members, cutoff):
     posts = []
     cursor = None
+    checked = 0
 
-    while True:
+    stats = {
+        "old": 0,
+        "no_date": 0,
+        "not_member": 0,
+        "no_media": 0,
+        "quote": 0,
+        "eligible": 0,
+    }
+
+    for page in range(MAX_PAGES):
+
         params = {
             "list": list_uri,
             "limit": PAGE_SIZE,
@@ -140,36 +175,43 @@ def get_list_posts(client, list_uri, members, cutoff):
 
         response = client.app.bsky.feed.get_list_feed(params)
 
-        stop_scanning = False
+        if not response.feed:
+            break
 
         for item in response.feed:
+            checked += 1
             post = item.post
-            record = post.record
+
+            record = getattr(post, "record", None)
 
             created_at = parse_created_at(
                 getattr(record, "created_at", None)
             )
 
             if not created_at:
+                stats["no_date"] += 1
                 continue
 
             if created_at < cutoff:
-                stop_scanning = True
+                stats["old"] += 1
                 continue
 
             author_did = post.author.did
 
-            # Explicitly verify that the author belongs to this list.
             if author_did not in members:
+                stats["not_member"] += 1
+                continue
+
+            if is_quote_post(post):
+                stats["quote"] += 1
                 continue
 
             media_type = get_media_type(post)
 
             if not media_type:
+                stats["no_media"] += 1
                 continue
 
-            # Only original posts and replies.
-            # Quote posts are excluded by the media filter above.
             posts.append({
                 "uri": post.uri,
                 "cid": post.cid,
@@ -178,10 +220,22 @@ def get_list_posts(client, list_uri, members, cutoff):
                 "media": media_type,
             })
 
-        if stop_scanning or not response.cursor:
-            break
+            stats["eligible"] += 1
 
         cursor = response.cursor
+
+        if not cursor:
+            break
+
+    log(
+        f"Feed checked: {checked} | "
+        f"Old: {stats['old']} | "
+        f"No date: {stats['no_date']} | "
+        f"Not member: {stats['not_member']} | "
+        f"No media: {stats['no_media']} | "
+        f"Quotes: {stats['quote']} | "
+        f"Eligible: {stats['eligible']}"
+    )
 
     return posts
 
@@ -192,7 +246,11 @@ def main():
             "Missing GitHub Secret HOTTIESHEAVEN_PASSWORD."
         )
 
-    urls = [url.strip() for url in REPOST_LISTS if url.strip()]
+    urls = [
+        url.strip()
+        for url in REPOST_LISTS
+        if url.strip()
+    ]
 
     if not urls:
         raise RuntimeError("No repost lists configured.")
@@ -215,9 +273,11 @@ def main():
 
     for url in urls:
         list_uri = list_url_to_uri(url)
+
         log(f"Reading list: {list_uri}")
 
         members = get_list_members(client, list_uri)
+
         log(f"List members found: {len(members)}")
 
         posts = get_list_posts(
@@ -237,19 +297,26 @@ def main():
         reverse=True
     )
 
+    log(f"Total unique eligible posts: {len(all_posts)}")
+
     user_counts = {}
     reposted = 0
+    skipped_state = 0
+    skipped_limit = 0
 
     for post in all_posts:
+
         if reposted >= MAX_PER_RUN:
             break
 
         author = post["author"]
 
-        if user_counts.get(author, 0) >= MAX_PER_USER:
+        if post["uri"] in state:
+            skipped_state += 1
             continue
 
-        if post["uri"] in state:
+        if user_counts.get(author, 0) >= MAX_PER_USER:
+            skipped_limit += 1
             continue
 
         try:
@@ -272,6 +339,8 @@ def main():
 
     log("================================")
     log(f"Eligible posts found: {len(all_posts)}")
+    log(f"Already in state: {skipped_state}")
+    log(f"Skipped per-user limit: {skipped_limit}")
     log(f"Successful reposts: {reposted}")
     log("HOTTIESHEAVEN REPOSTER COMPLETE")
     log("================================")
