@@ -1,7 +1,6 @@
 
 import os
 import re
-import json
 import time
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
@@ -11,13 +10,15 @@ from atproto import Client
 # HOTTIESHEAVEN REPOSTER
 # Account: hottiesheaven.bsky.social
 #
-# - Repost originele foto- en videoposts
+# - Originele foto- en videoposts reposten
 # - Replies toegestaan als auteur lid is van de repostlijst
 # - Quote posts nooit reposten
 # - Alleen posts uit de laatste 6 uur
 # - Maximaal 5 posts per gebruiker
 # - Maximaal 25 reposts per run
-# - Originele post wordt rechtstreeks gerepost
+# - Like na succesvolle nieuwe repost
+# - Nooit automatisch unliken
+# - Repost- en like-status samen bewaren
 # ============================================================
 
 USERNAME = "hottiesheaven.bsky.social"
@@ -84,21 +85,43 @@ def list_url_to_uri(url):
 
 
 def load_state():
+    state = {
+        "reposts": set(),
+        "likes": set(),
+    }
+
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as file:
-            return set(
-                line.strip()
-                for line in file
-                if line.strip()
-            )
+            for line in file:
+                line = line.strip()
+
+                if not line:
+                    continue
+
+                # Nieuwe state-regels.
+                if line.startswith("REPOST|"):
+                    state["reposts"].add(line[7:])
+                elif line.startswith("LIKE|"):
+                    state["likes"].add(line[5:])
+
+                # Compatibiliteit met het oude statebestand:
+                # bestaande regels bevatten alleen de post-URI.
+                elif line.startswith("at://"):
+                    state["reposts"].add(line)
+
     except FileNotFoundError:
-        return set()
+        pass
+
+    return state
 
 
 def save_state(state):
     with open(STATE_FILE, "w", encoding="utf-8") as file:
-        for uri in sorted(state):
-            file.write(uri + "\n")
+        for uri in sorted(state["reposts"]):
+            file.write(f"REPOST|{uri}\n")
+
+        for uri in sorted(state["likes"]):
+            file.write(f"LIKE|{uri}\n")
 
 
 def get_list_members(list_uri):
@@ -146,8 +169,8 @@ def is_reply(post):
 
 def embed_type(post):
     """
-    Controleert zowel het originele record-embed als de view-embed.
-    Quote embeds worden altijd uitgesloten.
+    Controleert record-embed en view-embed.
+    Quote posts worden altijd uitgesloten.
     """
 
     record = get_attr(post, "record")
@@ -157,35 +180,31 @@ def embed_type(post):
         get_attr(post, "embed"),
     ]
 
+    # Eerst quote embeds uitsluiten.
     for embed in embeds:
         if embed is None:
             continue
 
         name = embed.__class__.__name__.lower()
-
         py_type = str(
             getattr(embed, "py_type", "") or ""
         ).lower()
 
         type_text = name + " " + py_type
 
-        # Quote posts en quote posts met media uitsluiten.
         if (
             "recordwithmedia" in type_text
             or "record_with_media" in type_text
+            or "record" in type_text
         ):
             return "quote"
 
-        if "record" in type_text:
-            return "quote"
-
-    # Eerst controleren of er een direct media-embed aanwezig is.
+    # Directe foto- en video-embeds herkennen.
     for embed in embeds:
         if embed is None:
             continue
 
         name = embed.__class__.__name__.lower()
-
         py_type = str(
             getattr(embed, "py_type", "") or ""
         ).lower()
@@ -202,18 +221,7 @@ def embed_type(post):
 
 
 def suitable(post):
-    # Quote posts nooit toelaten.
-    media = embed_type(post)
-
-    if media not in {"photo", "video"}:
-        return False
-
-    return True
-
-
-def is_old(post, cutoff):
-    dt = post_datetime(post)
-    return bool(dt and dt < cutoff)
+    return embed_type(post) in {"photo", "video"}
 
 
 def get_list_posts(list_uri, members, cutoff):
@@ -251,10 +259,8 @@ def get_list_posts(list_uri, members, cutoff):
             post = item.post
             stats["checked"] += 1
 
-            author_did = post.author.did
-
             # Auteur moet lid zijn van de ingestelde lijst.
-            if author_did not in members:
+            if post.author.did not in members:
                 stats["not_member"] += 1
                 continue
 
@@ -279,23 +285,23 @@ def get_list_posts(list_uri, members, cutoff):
                 stats["no_media"] += 1
                 continue
 
-            if is_reply(post):
+            reply = is_reply(post)
+
+            if reply:
                 stats["replies"] += 1
 
             posts.append({
                 "uri": post.uri,
                 "cid": post.cid,
-                "author": author_did,
+                "author": post.author.did,
                 "created_at": created_at,
                 "media": media,
-                "reply": is_reply(post),
+                "reply": reply,
             })
 
             stats["eligible"] += 1
 
-        log(
-            f"Pagina {page}: {len(response.feed)} posts bekeken"
-        )
+        log(f"Pagina {page}: {len(response.feed)} posts bekeken")
 
         if stop_scanning or not response.cursor:
             break
@@ -315,6 +321,37 @@ def get_list_posts(list_uri, members, cutoff):
     )
 
     return posts
+
+
+def like_post(uri, cid, state):
+    """
+    Like uitsluitend na een succesvolle nieuwe repost.
+    Nooit unliken.
+    """
+
+    if uri in state["likes"]:
+        log(f"LIKE SKIP: al geregistreerd | {uri}")
+        return
+
+    try:
+        client.like(uri, cid)
+
+        state["likes"].add(uri)
+
+        log(f"LIKE SUCCESS | {uri}")
+
+        time.sleep(0.5)
+
+    except Exception as exc:
+        message = str(exc).lower()
+
+        # Als Bluesky meldt dat de post al geliket is,
+        # registreren we dit zonder een unlike uit te voeren.
+        if "already" in message or "duplicate" in message:
+            state["likes"].add(uri)
+            log(f"LIKE BESTOND AL | {uri}")
+        else:
+            log(f"LIKE ERROR | {uri}: {exc}")
 
 
 def main():
@@ -368,13 +405,15 @@ def main():
                 seen.add(post["uri"])
                 all_posts.append(post)
 
-    # Oudste eerst, nieuwste als laatste.
+    # Oudste eerst.
     all_posts.sort(
         key=lambda post: post["created_at"]
     )
 
     user_counts = defaultdict(int)
+
     reposted = 0
+    liked = 0
     already_done = 0
     skipped_user_limit = 0
 
@@ -386,9 +425,10 @@ def main():
             break
 
         uri = post["uri"]
+        cid = post["cid"]
         author = post["author"]
 
-        if uri in state:
+        if uri in state["reposts"]:
             already_done += 1
             continue
 
@@ -397,10 +437,10 @@ def main():
             continue
 
         try:
-            # Rechtstreeks de originele post reposten.
-            client.repost(uri, post["cid"])
+            # Originele post rechtstreeks reposten.
+            client.repost(uri, cid)
 
-            state.add(uri)
+            state["reposts"].add(uri)
             user_counts[author] += 1
             reposted += 1
 
@@ -412,16 +452,30 @@ def main():
                 f"{reposted}/{MAX_PER_RUN} | {uri}"
             )
 
+            # Like direct na succesvolle repost.
+            likes_before = len(state["likes"])
+
+            like_post(uri, cid, state)
+
+            if len(state["likes"]) > likes_before:
+                liked += 1
+
+            # State direct bewaren, zodat repost en like-status
+            # niet verloren gaan als een volgende actie mislukt.
+            save_state(state)
+
             time.sleep(SLEEP_SECONDS)
 
         except Exception as exc:
             message = str(exc).lower()
 
             if "already" in message or "duplicate" in message:
-                state.add(uri)
-                log(f"Al gerepost, overgeslagen: {uri}")
+                state["reposts"].add(uri)
+                log(f"REPOST BESTOND AL | {uri}")
             else:
-                log(f"REPOST ERROR {uri}: {exc}")
+                log(f"REPOST ERROR | {uri}: {exc}")
+
+            save_state(state)
 
     save_state(state)
 
@@ -430,6 +484,9 @@ def main():
     log(f"Al verwerkt: {already_done}")
     log(f"Overgeslagen per-user limiet: {skipped_user_limit}")
     log(f"Succesvolle reposts: {reposted}")
+    log(f"Nieuwe likes geregistreerd: {liked}")
+    log(f"Totaal reposts in state: {len(state['reposts'])}")
+    log(f"Totaal likes in state: {len(state['likes'])}")
     log("HOTTIESHEAVEN REPOSTER COMPLETE")
     log("================================")
 
